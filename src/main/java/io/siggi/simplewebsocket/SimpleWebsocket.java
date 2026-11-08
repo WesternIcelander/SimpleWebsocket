@@ -2,11 +2,14 @@ package io.siggi.simplewebsocket;
 
 import io.siggi.http.HTTPRequest;
 
+import javax.net.ssl.SSLSocket;
+
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
 import java.nio.ByteBuffer;
@@ -322,6 +325,43 @@ public class SimpleWebsocket implements Closeable {
      *
      * @param pingFrequency milliseconds between pings, 0 to not send pings
      */
+    /**
+     * @return the address of the peer. For a server behind a reverse proxy, this is the proxy's address, the
+     * client's address is usually in a handshake header such as X-Forwarded-For, see {@link #getHandshakeHeader}.
+     */
+    public InetSocketAddress getRemoteAddress() {
+        return (InetSocketAddress) socket.getRemoteSocketAddress();
+    }
+
+    /**
+     * @return the local address of the connection
+     */
+    public InetSocketAddress getLocalAddress() {
+        return (InetSocketAddress) socket.getLocalSocketAddress();
+    }
+
+    /**
+     * @return true if this is the client side of the connection, false if it is the server side
+     */
+    public boolean isClient() {
+        return isClient;
+    }
+
+    /**
+     * @return true if the connection uses TLS
+     */
+    public boolean isSecure() {
+        return socket instanceof SSLSocket;
+    }
+
+    /**
+     * @return true until the connection starts closing: after {@link #close()} is called, a close frame is received,
+     * the connection fails, or the peer disconnects
+     */
+    public boolean isOpen() {
+        return !closed;
+    }
+
     void setHandshakeHeaders(Map<String, List<String>> handshakeHeaders) {
         this.handshakeHeaders = handshakeHeaders;
     }
