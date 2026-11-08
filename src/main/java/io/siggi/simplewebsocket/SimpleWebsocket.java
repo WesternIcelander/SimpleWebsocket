@@ -315,6 +315,30 @@ public class SimpleWebsocket implements Closeable {
     }
 
     /**
+     * Get the number of payload bytes waiting in the send queue, in non-blocking mode. Use it to notice a peer that
+     * isn't keeping up, for example to skip sending it updates, before {@link #setMaxQueuedBytes(long) the limit}
+     * closes the connection.
+     *
+     * @return the number of queued payload bytes, always 0 in blocking mode
+     */
+    public long getQueuedBytes() {
+        synchronized (sendQueueLock) {
+            return queuedBytes;
+        }
+    }
+
+    /**
+     * Get the number of messages (and fragments of message streams) waiting in the send queue, in non-blocking mode.
+     *
+     * @return the number of queued frames, always 0 in blocking mode
+     */
+    public int getQueuedMessageCount() {
+        synchronized (sendQueueLock) {
+            return sendQueue.size();
+        }
+    }
+
+    /**
      * Get whether incoming pings are answered automatically. See {@link #setHandleIncomingPingsAutomatically(boolean)}.
      *
      * @return true if pings are answered automatically
