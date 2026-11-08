@@ -1632,7 +1632,7 @@ public class SimpleWebsocket implements Closeable {
         }
     }
 
-    private static ScheduledExecutorService closeTimer() {
+    static ScheduledExecutorService closeTimer() {
         return CloseTimer.INSTANCE;
     }
 
