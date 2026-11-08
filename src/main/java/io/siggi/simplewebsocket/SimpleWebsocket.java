@@ -234,6 +234,9 @@ public class SimpleWebsocket implements Closeable {
      * Set the maximum payload length of a single incoming frame. If a frame larger than this is received, the
      * connection is closed with status 1009 (Message Too Big). Defaults to 16 KiB. Values above
      * {@link #MAX_SIZE_LIMIT} are reduced to it.
+     * <p>
+     * Browsers send every message as a single frame, so this also limits the size of messages from a browser,
+     * whatever {@link #setMaxMessageSize(long)} allows.
      *
      * @param maxPayloadLength the maximum frame payload length in bytes
      */
@@ -255,6 +258,9 @@ public class SimpleWebsocket implements Closeable {
      * Set the maximum total size of an incoming message, after reassembling all of its fragments. If a message grows
      * beyond this, the connection is closed with status 1009 (Message Too Big). Defaults to 1 MiB. Values above
      * {@link #MAX_SIZE_LIMIT} are reduced to it.
+     * <p>
+     * Each frame is also limited by {@link #setMaxPayloadLength(long)}, which defaults to 16 KiB. Browsers send every
+     * message as a single frame, so to accept larger messages from a browser, raise the frame limit as well.
      *
      * @param maxMessageSize the maximum message size in bytes
      */

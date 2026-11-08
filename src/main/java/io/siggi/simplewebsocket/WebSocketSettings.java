@@ -43,7 +43,9 @@ public abstract class WebSocketSettings<T extends WebSocketSettings<T>> {
     }
 
     /**
-     * Set the maximum payload length of a single incoming frame. Defaults to 16 KiB.
+     * Set the maximum payload length of a single incoming frame. Defaults to 16 KiB. Browsers send every message as a
+     * single frame, so this also limits the size of messages from a browser, whatever
+     * {@link #setMaxMessageSize(long)} allows.
      *
      * @param maxPayloadLength the maximum frame payload length in bytes
      * @return this
@@ -64,7 +66,9 @@ public abstract class WebSocketSettings<T extends WebSocketSettings<T>> {
     }
 
     /**
-     * Set the maximum size of an incoming message, after reassembling its fragments. Defaults to 1 MiB.
+     * Set the maximum size of an incoming message, after reassembling its fragments. Defaults to 1 MiB. Each frame is
+     * also limited by {@link #setMaxPayloadLength(long)} (16 KiB by default), and browsers send every message as a
+     * single frame, so to accept larger messages from a browser, raise both.
      *
      * @param maxMessageSize the maximum message size in bytes
      * @return this
