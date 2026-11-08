@@ -3,6 +3,7 @@ package io.siggi.simplewebsocket;
 import io.siggi.http.HTTPRequest;
 
 import java.io.IOException;
+import java.util.List;
 
 /**
  * Accepts WebSocket connections on the server side, applying the same settings to every connection.
@@ -51,6 +52,11 @@ public class WebSocketAcceptor extends WebSocketSettings<WebSocketAcceptor> {
 
         request.response.setHeader("Sec-WebSocket-Accept", Util.generateExpectedResponse(webSocketKey));
 
+        String subprotocol = selectSubprotocol(request.getHeaders("Sec-WebSocket-Protocol"));
+        if (subprotocol != null) {
+            request.response.setHeader("Sec-WebSocket-Protocol", subprotocol);
+        }
+
         PerMessageDeflate deflate = negotiateCompression()
                 ? PerMessageDeflate.negotiateServer(request.getHeaders("Sec-WebSocket-Extensions"))
                 : null;
@@ -61,6 +67,20 @@ public class WebSocketAcceptor extends WebSocketSettings<WebSocketAcceptor> {
         SimpleWebsocket ws = new SimpleWebsocket(request.response.upgradeConnection("websocket"), false);
         applyTo(ws);
         ws.setDeflate(deflate, isCompressingOutgoing());
+        ws.setSubprotocol(subprotocol);
         return ws;
+    }
+
+    /**
+     * @return the first of our subprotocols that the client offered, or null
+     */
+    private String selectSubprotocol(List<String> headerValues) {
+        List<String> supported = getSubprotocols();
+        if (headerValues == null || supported.isEmpty()) return null;
+        List<String> offered = SimpleWebsocketUtil.splitList(headerValues);
+        for (String protocol : supported) {
+            if (offered.contains(protocol)) return protocol;
+        }
+        return null;
     }
 }

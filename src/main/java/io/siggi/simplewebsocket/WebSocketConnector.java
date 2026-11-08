@@ -93,6 +93,10 @@ public class WebSocketConnector extends WebSocketSettings<WebSocketConnector> {
             request.append("Host: ").append(host).append(port == defaultPort ? "" : (":" + port)).append("\r\n");
             request.append("Sec-WebSocket-Key: ").append(nonce).append("\r\n");
             request.append("Sec-WebSocket-Version: 13\r\n");
+            List<String> subprotocols = getSubprotocols();
+            if (!subprotocols.isEmpty()) {
+                request.append("Sec-WebSocket-Protocol: ").append(String.join(", ", subprotocols)).append("\r\n");
+            }
             boolean offerCompression = negotiateCompression();
             if (offerCompression) {
                 request.append("Sec-WebSocket-Extensions: ").append(PerMessageDeflate.CLIENT_OFFER).append("\r\n");
@@ -121,6 +125,13 @@ public class WebSocketConnector extends WebSocketSettings<WebSocketConnector> {
                     || !SimpleWebsocketUtil.hasToken(headers.get("connection"), "Upgrade")) {
                 throw new IOException("Server does not support WebSocket");
             }
+            String subprotocol = headers.get("sec-websocket-protocol");
+            if (subprotocol != null) {
+                subprotocol = subprotocol.trim();
+                if (!subprotocols.contains(subprotocol)) {
+                    throw new IOException("Server selected a subprotocol that wasn't offered: " + subprotocol);
+                }
+            }
             String extensions = headers.get("sec-websocket-extensions");
             PerMessageDeflate deflate = null;
             if (extensions != null && !extensions.trim().isEmpty()) {
@@ -132,6 +143,7 @@ public class WebSocketConnector extends WebSocketSettings<WebSocketConnector> {
             SimpleWebsocket ws = new SimpleWebsocket(socket, true);
             applyTo(ws);
             ws.setDeflate(deflate, isCompressingOutgoing());
+            ws.setSubprotocol(subprotocol);
             success = true;
             return ws;
         } finally {

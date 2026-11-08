@@ -119,6 +119,7 @@ public class SimpleWebsocket implements Closeable {
      */
     private PerMessageDeflate deflate;
     private volatile boolean compressOutgoing;
+    private String subprotocol;
 
     private final long id;
     private static long nextId = 0;
@@ -319,6 +320,20 @@ public class SimpleWebsocket implements Closeable {
      *
      * @param pingFrequency milliseconds between pings, 0 to not send pings
      */
+    void setSubprotocol(String subprotocol) {
+        this.subprotocol = subprotocol;
+    }
+
+    /**
+     * Get the subprotocol (Sec-WebSocket-Protocol) negotiated during the handshake.
+     *
+     * @return the subprotocol, or null if none was negotiated
+     * @see WebSocketSettings#setSubprotocols(String...)
+     */
+    public String getSubprotocol() {
+        return subprotocol;
+    }
+
     void setDeflate(PerMessageDeflate deflate, boolean compressOutgoing) {
         this.deflate = deflate;
         this.compressOutgoing = compressOutgoing;

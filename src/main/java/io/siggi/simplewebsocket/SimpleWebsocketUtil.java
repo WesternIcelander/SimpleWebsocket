@@ -6,8 +6,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 class SimpleWebsocketUtil {
@@ -23,6 +25,21 @@ class SimpleWebsocketUtil {
         return hasToken(request.getHeader("Connection"), "Upgrade")
                 && hasToken(request.getHeader("Upgrade"), "websocket")
                 && request.getHeader("Sec-WebSocket-Key") != null;
+    }
+
+    /**
+     * Split comma separated header values into their trimmed, non-empty elements.
+     */
+    static List<String> splitList(List<String> headerValues) {
+        List<String> result = new ArrayList<>();
+        for (String headerValue : headerValues) {
+            if (headerValue == null) continue;
+            for (String part : headerValue.split(",")) {
+                part = part.trim();
+                if (!part.isEmpty()) result.add(part);
+            }
+        }
+        return result;
     }
 
     static boolean hasToken(String headerValue, String token) {

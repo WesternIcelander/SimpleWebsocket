@@ -1,6 +1,10 @@
 package io.siggi.simplewebsocket;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 
 /**
  * Settings shared by {@link WebSocketAcceptor} and {@link WebSocketConnector}, applied to every connection they
@@ -19,6 +23,7 @@ public abstract class WebSocketSettings<T extends WebSocketSettings<T>> {
     private volatile boolean handleIncomingPingsAutomatically = true;
     private volatile boolean allowIncomingCompression = true;
     private volatile boolean compressOutgoing = false;
+    private volatile List<String> subprotocols = Collections.emptyList();
 
     WebSocketSettings() {
     }
@@ -197,6 +202,45 @@ public abstract class WebSocketSettings<T extends WebSocketSettings<T>> {
     public T setCompressOutgoing(boolean compressOutgoing) {
         this.compressOutgoing = compressOutgoing;
         return self();
+    }
+
+    /**
+     * @return the subprotocols, in order of preference, empty if none
+     * @see #setSubprotocols(String...)
+     */
+    public List<String> getSubprotocols() {
+        return subprotocols;
+    }
+
+    /**
+     * Set the subprotocols (Sec-WebSocket-Protocol) to negotiate, in order of preference. On a
+     * {@link WebSocketConnector} these are offered to the server, and the connection fails if the server picks one
+     * that wasn't offered. On a {@link WebSocketAcceptor} these are the ones supported: the first one in this list
+     * that the client offered is selected. If the client offered none of them, the connection is accepted without a
+     * subprotocol. See {@link SimpleWebsocket#getSubprotocol()}.
+     *
+     * @param subprotocols the subprotocol names, case-sensitive
+     * @return this
+     * @throws IllegalArgumentException if a name is empty or contains characters not allowed in an HTTP token
+     */
+    public T setSubprotocols(String... subprotocols) {
+        List<String> list = new ArrayList<>(Arrays.asList(subprotocols));
+        for (String protocol : list) {
+            if (!isToken(protocol)) {
+                throw new IllegalArgumentException("Invalid subprotocol name: " + protocol);
+            }
+        }
+        this.subprotocols = Collections.unmodifiableList(list);
+        return self();
+    }
+
+    private static boolean isToken(String s) {
+        if (s == null || s.isEmpty()) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c <= 0x20 || c >= 0x7f || "()<>@,;:\\\"/[]?={}".indexOf(c) >= 0) return false;
+        }
+        return true;
     }
 
     boolean negotiateCompression() {
