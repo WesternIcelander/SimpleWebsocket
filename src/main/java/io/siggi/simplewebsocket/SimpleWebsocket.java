@@ -5,6 +5,7 @@ import io.siggi.http.HTTPRequest;
 import javax.net.ssl.SSLSocket;
 
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
@@ -14,6 +15,7 @@ import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -132,6 +134,15 @@ public class SimpleWebsocket implements Closeable {
      * The thread sending queued messages in non-blocking mode, null in blocking mode.
      */
     private volatile Thread outgoingThread;
+
+    // What happened when closing, for getCloseInfo(). Guarded by closeInfoLock (taken without other locks held,
+    // or while holding writeLock or sendQueueLock, but nothing is locked while holding it).
+    private final Object closeInfoLock = new Object();
+    private byte[] localClosePayload;
+    private byte[] remoteClosePayload;
+    private boolean closeFrameWritten;
+    private boolean closeInitiatedByPeer;
+    private IOException closeError;
     private volatile int writeTimeout = 15000;
 
     /**
@@ -312,6 +323,40 @@ public class SimpleWebsocket implements Closeable {
     public void setMaxQueuedBytes(long maxQueuedBytes) {
         if (maxQueuedBytes < 0L) throw new IllegalArgumentException("maxQueuedBytes must not be negative");
         this.maxQueuedBytes = maxQueuedBytes;
+    }
+
+    /**
+     * Get why and how the connection closed.
+     *
+     * @return the close info, or null while the connection is open (see {@link #isOpen()})
+     */
+    public WebSocketCloseInfo getCloseInfo() {
+        if (!closed) return null;
+        synchronized (closeInfoLock) {
+            return new WebSocketCloseInfo(remoteClosePayload, localClosePayload,
+                    remoteClosePayload != null && closeFrameWritten, closeInitiatedByPeer, closeError);
+        }
+    }
+
+    /**
+     * Remember the first error that ends the connection.
+     */
+    private void recordError(IOException error) {
+        synchronized (closeInfoLock) {
+            if (closeError == null) closeError = error;
+        }
+    }
+
+    private void recordLocalClose(byte[] payload) {
+        synchronized (closeInfoLock) {
+            if (localClosePayload == null) localClosePayload = payload;
+        }
+    }
+
+    private void recordPeerClosedWithoutCloseFrame() {
+        if (!receivedCloseFrame) {
+            recordError(new EOFException("Connection closed by the peer without a close frame"));
+        }
     }
 
     /**
@@ -532,6 +577,7 @@ public class SimpleWebsocket implements Closeable {
             if (closed) {
                 return null; // The socket was closed while closing the connection.
             }
+            recordError(e);
             throw e;
         }
     }
@@ -560,6 +606,7 @@ public class SimpleWebsocket implements Closeable {
                 }
                 WebSocketPacket pkt = read1();
                 if (pkt == null) {
+                    recordPeerClosedWithoutCloseFrame();
                     abort();
                     return null;
                 }
@@ -584,6 +631,7 @@ public class SimpleWebsocket implements Closeable {
             if (closed) {
                 return null;
             }
+            recordError(e);
             throw e;
         }
     }
@@ -608,6 +656,7 @@ public class SimpleWebsocket implements Closeable {
             }
             WebSocketPacket pkt = read1();
             if (pkt == null) {
+                recordPeerClosedWithoutCloseFrame();
                 abort();
                 throw new IOException("WebSocket closed before the end of the message");
             }
@@ -671,7 +720,9 @@ public class SimpleWebsocket implements Closeable {
             }
             WebSocketPacket pkt = read1();
             if (pkt == null) {
-                abort(); // The stream ended or the connection was failed, nothing more can be read.
+                // The stream ended or the connection was failed, nothing more can be read.
+                recordPeerClosedWithoutCloseFrame();
+                abort();
                 return null;
             }
             if (pkt.opcode == WebSocketMessage.OPCODE_CLOSE) {
@@ -710,15 +761,19 @@ public class SimpleWebsocket implements Closeable {
     private WebSocketMessage receivedClose(byte[] p) {
         if (p.length >= 2) {
             if (!isValidCloseCode(((p[0] & 0xff) << 8) | (p[1] & 0xff))) {
-                return fail(CLOSE_PROTOCOL_ERROR);
+                return fail(CLOSE_PROTOCOL_ERROR, "Invalid close status code");
             }
             if (!isValidUtf8(p, 2)) {
-                return fail(CLOSE_INVALID_DATA);
+                return fail(CLOSE_INVALID_DATA, "Close reason is not valid UTF-8");
             }
         } else if (p.length == 1) {
-            return fail(CLOSE_PROTOCOL_ERROR);
+            return fail(CLOSE_PROTOCOL_ERROR, "Close frame with a 1 byte payload");
         }
         receivedCloseFrame = true;
+        synchronized (closeInfoLock) {
+            remoteClosePayload = p;
+            closeInitiatedByPeer = localClosePayload == null;
+        }
         // Answer with a close frame echoing the status code (unless we sent one already), then close.
         closeWith(p.length >= 2 ? new byte[]{p[0], p[1]} : new byte[0], false);
         return new WebSocketMessage(WebSocketMessage.OPCODE_CLOSE, p);
@@ -733,11 +788,11 @@ public class SimpleWebsocket implements Closeable {
     private byte[] dataFrameContent(WebSocketPacket pkt) throws IOException {
         if (pkt.opcode == WebSocketMessage.OPCODE_CONTINUATION) {
             if (!messageInProgress) {
-                return fail(CLOSE_PROTOCOL_ERROR); // continuation without a message to continue
+                return fail(CLOSE_PROTOCOL_ERROR, "Continuation frame without a message to continue");
             }
         } else {
             if (messageInProgress) {
-                return fail(CLOSE_PROTOCOL_ERROR); // new message before the previous one was finished
+                return fail(CLOSE_PROTOCOL_ERROR, "New message before the previous one was finished");
             }
             readOpcode = pkt.opcode;
             readCompressed = pkt.compressed;
@@ -750,9 +805,9 @@ public class SimpleWebsocket implements Closeable {
             try {
                 deflate.decompress(pkt.payload, pkt.fin, inflateBuffer, maxMessageSize - readMessageSize);
             } catch (DataFormatException e) {
-                return fail(CLOSE_INVALID_DATA);
+                return fail(CLOSE_INVALID_DATA, "Invalid compressed data");
             } catch (PerMessageDeflate.TooBigException e) {
-                return fail(CLOSE_MESSAGE_TOO_BIG);
+                return fail(CLOSE_MESSAGE_TOO_BIG, "Message too big");
             }
             content = inflateBuffer.toByteArray();
             if (content.length > KEEP_READ_BUFFER_SIZE) {
@@ -767,7 +822,7 @@ public class SimpleWebsocket implements Closeable {
         if (readOpcode == WebSocketMessage.OPCODE_TEXT) {
             // Checked frame by frame, so invalid text fails the connection as soon as it arrives.
             if (!utf8Validator.feed(content, 0, content.length) || (pkt.fin && !utf8Validator.isComplete())) {
-                return fail(CLOSE_INVALID_DATA);
+                return fail(CLOSE_INVALID_DATA, "Text is not valid UTF-8");
             }
         }
         messageInProgress = !pkt.fin;
@@ -803,11 +858,17 @@ public class SimpleWebsocket implements Closeable {
             }
         }
         boolean controlFrame = opcode >= 0x8;
-        if (rsv23 || (rsv1 && !compressed) // reserved bits must be 0 unless an extension defines them
-                || !isKnownOpcode(opcode)
-                || (controlFrame && (!fin || lengthOfPayload > 125L)) // control frames can't be fragmented or long
-                || mask == isClient) { // clients must mask their frames, servers must not
-            return fail(CLOSE_PROTOCOL_ERROR);
+        if (rsv23 || (rsv1 && !compressed)) { // reserved bits must be 0 unless an extension defines them
+            return fail(CLOSE_PROTOCOL_ERROR, "Reserved bits set");
+        }
+        if (!isKnownOpcode(opcode)) {
+            return fail(CLOSE_PROTOCOL_ERROR, "Unknown opcode " + opcode);
+        }
+        if (controlFrame && (!fin || lengthOfPayload > 125L)) { // control frames can't be fragmented or long
+            return fail(CLOSE_PROTOCOL_ERROR, "Fragmented or too long control frame");
+        }
+        if (mask == isClient) { // clients must mask their frames, servers must not
+            return fail(CLOSE_PROTOCOL_ERROR, isClient ? "Masked frame from server" : "Unmasked frame from client");
         }
         // Check the limits before allocating anything. A 64-bit length with the high bit set is negative.
         // Compressed messages are checked against maxMessageSize while decompressing instead.
@@ -817,7 +878,8 @@ public class SimpleWebsocket implements Closeable {
         if (lengthOfPayload < 0L
                 || lengthOfPayload > maxPayloadLength
                 || (!controlFrame && !partOfCompressedMessage && messageSizeSoFar + lengthOfPayload > maxMessageSize)) {
-            return fail(CLOSE_MESSAGE_TOO_BIG);
+            return fail(CLOSE_MESSAGE_TOO_BIG, lengthOfPayload > maxPayloadLength || lengthOfPayload < 0L
+                    ? "Frame too big" : "Message too big");
         }
         byte[] maskKey = null;
         if (mask) {
@@ -892,8 +954,9 @@ public class SimpleWebsocket implements Closeable {
      *
      * @return null, for convenient use as {@code return fail(code);} in the read methods
      */
-    private <T> T fail(int statusCode) {
-        closeWithStatus(statusCode);
+    private <T> T fail(int statusCode, String reason) {
+        recordError(new IOException("The peer violated the protocol, closed with status " + statusCode + ": " + reason));
+        closeWithStatus(statusCode, reason);
         return null;
     }
 
@@ -1071,7 +1134,10 @@ public class SimpleWebsocket implements Closeable {
                     throw new IOException("WebSocket is closed");
                 }
                 if (isClose || queuedBytes + msg.getLength() <= maxQueuedBytes) {
-                    if (isClose) closeQueued = true;
+                    if (isClose) {
+                        closeQueued = true;
+                        recordLocalClose(msg.rawBytes());
+                    }
                     sendQueue.add(msg);
                     queuedBytes += msg.getLength();
                     sendQueueLock.notifyAll();
@@ -1079,6 +1145,7 @@ public class SimpleWebsocket implements Closeable {
                 }
             }
             // The peer isn't keeping up. Drop the connection rather than buffer without limit.
+            recordError(new IOException("Send queue full, the peer isn't reading fast enough"));
             abort();
             throw new IOException("Send queue full, closed the WebSocket");
         }
@@ -1108,7 +1175,13 @@ public class SimpleWebsocket implements Closeable {
      */
     private void writeFrame(WebSocketMessage msg) throws IOException {
         if (sentCloseFrame) return;
-        if (msg.getOpcode() == WebSocketMessage.OPCODE_CLOSE) sentCloseFrame = true;
+        if (msg.getOpcode() == WebSocketMessage.OPCODE_CLOSE) {
+            sentCloseFrame = true;
+            synchronized (closeInfoLock) {
+                closeFrameWritten = true;
+                if (localClosePayload == null) localClosePayload = msg.rawBytes();
+            }
+        }
         int timeout = writeTimeout;
         ScheduledFuture<?> timer = timeout > 0
                 ? closeTimer().schedule(this::writeTimedOut, timeout, TimeUnit.MILLISECONDS)
@@ -1134,6 +1207,7 @@ public class SimpleWebsocket implements Closeable {
      * write fail with an IOException.
      */
     private void writeTimedOut() {
+        recordError(new SocketTimeoutException("Write timed out, the peer isn't reading"));
         abort();
     }
 
@@ -1223,8 +1297,17 @@ public class SimpleWebsocket implements Closeable {
     /**
      * Fail the connection: send a close frame with the status code and close.
      */
-    private void closeWithStatus(int statusCode) {
-        closeWith(new byte[]{(byte) ((statusCode >> 8) & 0xff), (byte) (statusCode & 0xff)}, true);
+    private void closeWithStatus(int statusCode, String reason) {
+        closeWith(closePayload(statusCode, reason), true);
+    }
+
+    private static byte[] closePayload(int statusCode, String reason) {
+        byte[] reasonBytes = reason == null ? new byte[0] : reason.getBytes(StandardCharsets.UTF_8);
+        byte[] payload = new byte[2 + reasonBytes.length];
+        payload[0] = (byte) (statusCode >> 8);
+        payload[1] = (byte) statusCode;
+        System.arraycopy(reasonBytes, 0, payload, 2, reasonBytes.length);
+        return payload;
     }
 
     /**
@@ -1237,6 +1320,7 @@ public class SimpleWebsocket implements Closeable {
      *                     peer lose the close frame
      */
     private void closeWith(byte[] payload, boolean discardInput) {
+        recordLocalClose(payload);
         scheduleForceClose();
         Thread outgoing = outgoingThread;
         if (outgoing != null) {
@@ -1315,6 +1399,7 @@ public class SimpleWebsocket implements Closeable {
             if (closed) {
                 return;
             }
+            recordLocalClose(payload);
             closed = true;
             letOutgoingThreadFinish = nonBlockingMode;
             if (letOutgoingThreadFinish && !closeQueued) {
@@ -1504,14 +1589,16 @@ public class SimpleWebsocket implements Closeable {
                 }
             }
         } catch (Exception e) {
+            if (e instanceof IOException && !closed) recordError((IOException) e);
         } finally {
             try {
                 close();
             } catch (Exception e) {
             }
+            WebSocketCloseInfo closeInfo = getCloseInfo();
             for (WebSocketListener listener : listeners) {
                 try {
-                    listener.socketClosed(this);
+                    listener.socketClosed(this, closeInfo);
                 } catch (Exception e) {
                 }
             }
@@ -1556,6 +1643,7 @@ public class SimpleWebsocket implements Closeable {
                 send0(msg);
             }
         } catch (IOException | InterruptedException e) {
+            if (e instanceof IOException && !closed) recordError((IOException) e);
             abort();
         }
     }
