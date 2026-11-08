@@ -107,6 +107,10 @@ public class SimpleWebsocket implements Closeable {
      */
     private static final long DISCARD_INPUT_TIMEOUT = 1000L;
     private volatile ScheduledFuture<?> forceCloseTimer;
+    /**
+     * The thread sending queued messages in non-blocking mode, null in blocking mode.
+     */
+    private volatile Thread outgoingThread;
     private volatile int writeTimeout = 15000;
 
     private final long id;
@@ -304,17 +308,21 @@ public class SimpleWebsocket implements Closeable {
         }
         this.pingFrequency = pingFrequency;
         this.handleIncomingPingsAutomatically = handleIncomingPingsAutomatically;
+        Thread incoming;
+        Thread outgoing;
         if (threadFactory == null) {
-            new Thread(this::incomingThread, "WebSocket-" + id + "-In").start();
-            new Thread(this::outgoingThread, "WebSocket-" + id + "-Out").start();
+            incoming = new Thread(this::incomingThread);
+            outgoing = new Thread(this::outgoingThread);
         } else {
-            Thread incoming = threadFactory.newThread(this::incomingThread);
-            incoming.setName("WebSocket-" + id + "-In");
-            incoming.start();
-            Thread outgoing = threadFactory.newThread(this::outgoingThread);
-            outgoing.setName("WebSocket-" + id + "-Out");
-            outgoing.start();
+            incoming = threadFactory.newThread(this::incomingThread);
+            outgoing = threadFactory.newThread(this::outgoingThread);
         }
+        incoming.setName("WebSocket-" + id + "-In");
+        outgoing.setName("WebSocket-" + id + "-Out");
+        // Set before starting the incoming thread, which may need it to close the connection.
+        this.outgoingThread = outgoing;
+        incoming.start();
+        outgoing.start();
     }
 
     /**
@@ -696,8 +704,8 @@ public class SimpleWebsocket implements Closeable {
     }
 
     /**
-     * Send a close frame with the given payload (written immediately, bypassing the send queue) and close the
-     * socket. Only called from the thread reading from the socket.
+     * Send a close frame with the given payload and close the socket. Only called from the thread reading from the
+     * socket.
      *
      * @param payload      the close frame payload
      * @param discardInput true when failing the connection: unread input is discarded for a short while before
@@ -706,9 +714,22 @@ public class SimpleWebsocket implements Closeable {
      */
     private void closeWith(byte[] payload, boolean discardInput) {
         scheduleForceClose();
-        // Write the close frame before setting closed: in non-blocking mode the outgoing thread exits as soon as it
-        // sees closed with an empty queue.
-        writeCloseFrame(payload);
+        Thread outgoing = outgoingThread;
+        if (outgoing != null) {
+            // Non-blocking mode: messages the application already queued are sent before the close frame, rather
+            // than dropped. The outgoing thread exits once the close frame has been written.
+            synchronized (sendQueueLock) {
+                if (!closeQueued) {
+                    sendQueue.add(new WebSocketMessage(WebSocketMessage.OPCODE_CLOSE, payload));
+                    closeQueued = true;
+                }
+                closed = true;
+                sendQueueLock.notifyAll();
+            }
+            joinWithin(outgoing, CLOSE_TIMEOUT);
+        } else {
+            writeCloseFrame(payload);
+        }
         markClosed();
         if (discardInput) {
             discardInput();
@@ -827,6 +848,26 @@ public class SimpleWebsocket implements Closeable {
             if (interrupted) {
                 Thread.currentThread().interrupt();
             }
+        }
+    }
+
+    /**
+     * Wait for the thread to finish, at most timeoutMillis. Keeps waiting if interrupted, restoring the interrupt
+     * status afterwards.
+     */
+    private static void joinWithin(Thread thread, long timeoutMillis) {
+        long deadline = System.currentTimeMillis() + timeoutMillis;
+        boolean interrupted = false;
+        long remaining;
+        while (thread.isAlive() && (remaining = deadline - System.currentTimeMillis()) > 0L) {
+            try {
+                thread.join(remaining);
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
         }
     }
 
