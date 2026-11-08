@@ -8,7 +8,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
@@ -29,6 +32,7 @@ import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
@@ -86,6 +90,18 @@ public class SimpleWebsocket implements Closeable {
      * A close frame has been written, nothing more may be written. Guarded by writeLock.
      */
     private boolean sentCloseFrame = false;
+
+    /**
+     * Held while sending a data message, and for as long as a message stream is open, so data messages don't get
+     * mixed into the fragments of a stream. Control frames don't need it. A semaphore rather than a lock, so a
+     * stream may be closed by a different thread than the one that opened it.
+     */
+    private final Semaphore messageLock = new Semaphore(1);
+    /**
+     * Payload size of each fragment sent by a message stream. Small enough for peers with a small frame limit, such
+     * as another SimpleWebsocket with the default 16 KiB, even after compression adds its overhead.
+     */
+    private static final int STREAM_FRAGMENT_SIZE = 8192;
 
     /**
      * Guards the send queue and the close flags. Never held while doing I/O.
@@ -495,18 +511,135 @@ public class SimpleWebsocket implements Closeable {
         }
     }
 
+    /**
+     * Read the next message as a stream, for messages that are large or should be processed while they arrive.
+     * Blocking mode only. The message's limits still apply, see {@link #setMaxMessageSize(long)}.
+     * <p>
+     * Read the stream to the end before reading the next message; if you don't, the rest of the message is skipped
+     * by the next call to read or readStream. Control frames are handled automatically and never returned: pings
+     * are always answered, pongs are ignored, and a close frame ends the connection (this returns null, or a stream
+     * that was being read throws an IOException).
+     *
+     * @return the message's content, or null if the connection was closed
+     * @throws IOException if an I/O error occurs, or the read times out
+     */
+    public WebSocketInputStream readStream() throws IOException {
+        if (nonBlockingMode) {
+            throw new IllegalStateException("Non blocking mode in use! Add an event listener instead!");
+        }
+        try {
+            skipCurrentStream();
+            while (true) {
+                if (receivedCloseFrame) {
+                    return null;
+                }
+                WebSocketPacket pkt = read1();
+                if (pkt == null) {
+                    abort();
+                    return null;
+                }
+                if (pkt.opcode >= 0x8) {
+                    if (pkt.opcode == WebSocketMessage.OPCODE_CLOSE) {
+                        receivedClose(pkt.payload);
+                        return null;
+                    }
+                    if (pkt.opcode == WebSocketMessage.OPCODE_PING) {
+                        send0(WebSocketMessage.createPong(new WebSocketMessage(pkt.opcode, pkt.payload)));
+                    }
+                    continue;
+                }
+                byte[] content = dataFrameContent(pkt);
+                if (content == null) {
+                    return null;
+                }
+                currentStream = new WebSocketInputStream(this, readOpcode, content, pkt.fin);
+                return currentStream;
+            }
+        } catch (IOException e) {
+            if (closed) {
+                return null;
+            }
+            throw e;
+        }
+    }
+
+    static final class StreamChunk {
+        final byte[] data;
+        final boolean last;
+
+        StreamChunk(byte[] data, boolean last) {
+            this.data = data;
+            this.last = last;
+        }
+    }
+
+    /**
+     * Read the next frame of the message being streamed, handling control frames in between.
+     */
+    StreamChunk readStreamChunk() throws IOException {
+        while (true) {
+            if (receivedCloseFrame) {
+                throw new IOException("WebSocket closed before the end of the message");
+            }
+            WebSocketPacket pkt = read1();
+            if (pkt == null) {
+                abort();
+                throw new IOException("WebSocket closed before the end of the message");
+            }
+            if (pkt.opcode >= 0x8) {
+                if (pkt.opcode == WebSocketMessage.OPCODE_CLOSE) {
+                    receivedClose(pkt.payload);
+                    throw new IOException("WebSocket closed before the end of the message");
+                }
+                if (pkt.opcode == WebSocketMessage.OPCODE_PING) {
+                    send0(WebSocketMessage.createPong(new WebSocketMessage(pkt.opcode, pkt.payload)));
+                }
+                continue;
+            }
+            byte[] content = dataFrameContent(pkt);
+            if (content == null) {
+                throw new IOException("WebSocket connection failed: invalid message");
+            }
+            return new StreamChunk(content, pkt.fin);
+        }
+    }
+
+    /**
+     * The stream returned by the last readStream, if any.
+     */
+    private WebSocketInputStream currentStream;
+
+    private void skipCurrentStream() throws IOException {
+        WebSocketInputStream stream = currentStream;
+        currentStream = null;
+        if (stream != null && !stream.isFinished()) {
+            stream.skipRest();
+        }
+    }
+
+    /**
+     * Reassembles fragmented messages.
+     */
     private ByteArrayOutputStream readBuffer = new ByteArrayOutputStream();
+    /**
+     * Receives the output of decompressing a frame.
+     */
+    private ByteArrayOutputStream inflateBuffer = new ByteArrayOutputStream();
     /**
      * After a fragmented message larger than this, the reassembly buffer is replaced instead of reused, so a single
      * large message doesn't keep a large buffer allocated for the rest of the connection.
      */
     private static final int KEEP_READ_BUFFER_SIZE = 65536;
+    // State of the message being received. Only used by the thread reading.
     private int readOpcode = 0;
     private boolean readCompressed = false;
     private boolean messageInProgress = false;
+    private long readMessageSize = 0L;
+    private final Utf8Validator utf8Validator = new Utf8Validator();
     private boolean receivedCloseFrame = false;
 
     private WebSocketMessage read0() throws IOException {
+        skipCurrentStream();
         while (true) {
             if (receivedCloseFrame) {
                 return null;
@@ -517,72 +650,103 @@ public class SimpleWebsocket implements Closeable {
                 return null;
             }
             if (pkt.opcode == WebSocketMessage.OPCODE_CLOSE) {
-                byte[] p = pkt.payload;
-                if (p.length >= 2) {
-                    if (!isValidCloseCode(((p[0] & 0xff) << 8) | (p[1] & 0xff))) {
-                        return fail(CLOSE_PROTOCOL_ERROR);
-                    }
-                    if (!isValidUtf8(p, 2)) {
-                        return fail(CLOSE_INVALID_DATA);
-                    }
-                } else if (p.length == 1) {
-                    return fail(CLOSE_PROTOCOL_ERROR);
-                }
-                receivedCloseFrame = true;
-                // Answer with a close frame echoing the status code (unless we sent one already), then close.
-                closeWith(p.length >= 2 ? new byte[]{p[0], p[1]} : new byte[0], false);
-                return new WebSocketMessage(pkt.opcode, p);
+                return receivedClose(pkt.payload);
             }
             if (pkt.opcode >= 0x8) {
                 // Control frames may be interleaved with the fragments of a data message
                 // and must not disturb the message being reassembled.
                 return new WebSocketMessage(pkt.opcode, pkt.payload);
             }
-            if (pkt.opcode == WebSocketMessage.OPCODE_CONTINUATION) {
-                if (!messageInProgress) {
-                    return fail(CLOSE_PROTOCOL_ERROR); // continuation without a message to continue
-                }
-            } else {
-                if (messageInProgress) {
-                    return fail(CLOSE_PROTOCOL_ERROR); // new message before the previous one was finished
-                }
-                readBuffer.reset();
-                readOpcode = pkt.opcode;
-                readCompressed = pkt.compressed;
+            byte[] content = dataFrameContent(pkt);
+            if (content == null) {
+                return null;
             }
-            if (readCompressed) {
-                // Decompress as the frames arrive, the limit applies to the decompressed size.
-                try {
-                    deflate.decompress(pkt.payload, pkt.fin, readBuffer, maxMessageSize);
-                } catch (DataFormatException e) {
-                    return fail(CLOSE_INVALID_DATA);
-                } catch (PerMessageDeflate.TooBigException e) {
-                    return fail(CLOSE_MESSAGE_TOO_BIG);
-                }
+            if (pkt.fin && readBuffer.size() == 0) {
+                return new WebSocketMessage(readOpcode, content); // the common case: a message in a single frame
             }
+            readBuffer.write(content);
             if (pkt.fin) {
-                messageInProgress = false;
-                byte[] payload;
-                if (readCompressed || readBuffer.size() != 0) {
-                    if (!readCompressed) readBuffer.write(pkt.payload);
-                    payload = readBuffer.toByteArray();
-                    if (payload.length > KEEP_READ_BUFFER_SIZE) {
-                        readBuffer = new ByteArrayOutputStream();
-                    } else {
-                        readBuffer.reset();
-                    }
+                byte[] payload = readBuffer.toByteArray();
+                if (payload.length > KEEP_READ_BUFFER_SIZE) {
+                    readBuffer = new ByteArrayOutputStream();
                 } else {
-                    payload = pkt.payload;
-                }
-                if (readOpcode == WebSocketMessage.OPCODE_TEXT && !isValidUtf8(payload, 0)) {
-                    return fail(CLOSE_INVALID_DATA);
+                    readBuffer.reset();
                 }
                 return new WebSocketMessage(readOpcode, payload);
-            } else {
-                messageInProgress = true;
-                if (!readCompressed) readBuffer.write(pkt.payload);
             }
         }
+    }
+
+    /**
+     * Validate and answer a close frame from the peer.
+     *
+     * @return the close message, or null if it was invalid and the connection has been failed
+     */
+    private WebSocketMessage receivedClose(byte[] p) {
+        if (p.length >= 2) {
+            if (!isValidCloseCode(((p[0] & 0xff) << 8) | (p[1] & 0xff))) {
+                return fail(CLOSE_PROTOCOL_ERROR);
+            }
+            if (!isValidUtf8(p, 2)) {
+                return fail(CLOSE_INVALID_DATA);
+            }
+        } else if (p.length == 1) {
+            return fail(CLOSE_PROTOCOL_ERROR);
+        }
+        receivedCloseFrame = true;
+        // Answer with a close frame echoing the status code (unless we sent one already), then close.
+        closeWith(p.length >= 2 ? new byte[]{p[0], p[1]} : new byte[0], false);
+        return new WebSocketMessage(WebSocketMessage.OPCODE_CLOSE, p);
+    }
+
+    /**
+     * Process a text, binary or continuation frame: check that it fits the message sequence, decompress it, and
+     * validate text as UTF-8 as it arrives.
+     *
+     * @return the frame's content, or null if the connection has been failed
+     */
+    private byte[] dataFrameContent(WebSocketPacket pkt) throws IOException {
+        if (pkt.opcode == WebSocketMessage.OPCODE_CONTINUATION) {
+            if (!messageInProgress) {
+                return fail(CLOSE_PROTOCOL_ERROR); // continuation without a message to continue
+            }
+        } else {
+            if (messageInProgress) {
+                return fail(CLOSE_PROTOCOL_ERROR); // new message before the previous one was finished
+            }
+            readOpcode = pkt.opcode;
+            readCompressed = pkt.compressed;
+            readMessageSize = 0L;
+            utf8Validator.reset();
+        }
+        byte[] content;
+        if (readCompressed) {
+            // Decompress as the frames arrive, the limit applies to the decompressed size.
+            try {
+                deflate.decompress(pkt.payload, pkt.fin, inflateBuffer, maxMessageSize - readMessageSize);
+            } catch (DataFormatException e) {
+                return fail(CLOSE_INVALID_DATA);
+            } catch (PerMessageDeflate.TooBigException e) {
+                return fail(CLOSE_MESSAGE_TOO_BIG);
+            }
+            content = inflateBuffer.toByteArray();
+            if (content.length > KEEP_READ_BUFFER_SIZE) {
+                inflateBuffer = new ByteArrayOutputStream();
+            } else {
+                inflateBuffer.reset();
+            }
+        } else {
+            content = pkt.payload;
+        }
+        readMessageSize += content.length;
+        if (readOpcode == WebSocketMessage.OPCODE_TEXT) {
+            // Checked frame by frame, so invalid text fails the connection as soon as it arrives.
+            if (!utf8Validator.feed(content, 0, content.length) || (pkt.fin && !utf8Validator.isComplete())) {
+                return fail(CLOSE_INVALID_DATA);
+            }
+        }
+        messageInProgress = !pkt.fin;
+        return content;
     }
 
     private WebSocketPacket read1() throws IOException {
@@ -624,7 +788,7 @@ public class SimpleWebsocket implements Closeable {
         // Compressed messages are checked against maxMessageSize while decompressing instead.
         boolean partOfCompressedMessage = compressed
                 || (opcode == WebSocketMessage.OPCODE_CONTINUATION && messageInProgress && readCompressed);
-        long messageSizeSoFar = opcode == WebSocketMessage.OPCODE_CONTINUATION ? readBuffer.size() : 0L;
+        long messageSizeSoFar = opcode == WebSocketMessage.OPCODE_CONTINUATION ? readMessageSize : 0L;
         if (lengthOfPayload < 0L
                 || lengthOfPayload > maxPayloadLength
                 || (!controlFrame && !partOfCompressedMessage && messageSizeSoFar + lengthOfPayload > maxMessageSize)) {
@@ -709,12 +873,171 @@ public class SimpleWebsocket implements Closeable {
     }
 
     /**
+     * Send a binary message as a stream, for content that is large or produced bit by bit. The data is sent in
+     * fragments as it is written, and the message ends when the stream is closed. Use try-with-resources:
+     * <pre>{@code
+     * try (OutputStream out = ws.sendBinaryStream()) {
+     *     Files.copy(path, out);
+     * }
+     * }</pre>
+     * While the stream is open, other text and binary messages wait in {@link #send(WebSocketMessage)} until it is
+     * closed (pings, pongs and close frames don't wait). So always close it, even when an error occurs.
+     *
+     * @return the stream
+     * @throws IOException if the connection is closed
+     */
+    public OutputStream sendBinaryStream() throws IOException {
+        return openStream(WebSocketMessage.OPCODE_BINARY);
+    }
+
+    /**
+     * Send a text message as a stream, for content that is large or produced bit by bit. See
+     * {@link #sendBinaryStream()}, the same rules apply.
+     *
+     * @return the writer, which encodes as UTF-8
+     * @throws IOException if the connection is closed
+     */
+    public Writer sendTextStream() throws IOException {
+        return new OutputStreamWriter(openStream(WebSocketMessage.OPCODE_TEXT), StandardCharsets.UTF_8);
+    }
+
+    private OutputStream openStream(int opcode) throws IOException {
+        if (closed) {
+            throw new IOException("WebSocket is closed");
+        }
+        acquireMessageLock();
+        PerMessageDeflate deflate = this.deflate;
+        boolean compress = compressOutgoing && deflate != null && deflate.canCompressStream();
+        return new MessageOutputStream(opcode, compress);
+    }
+
+    /**
+     * One frame of a message sent as a stream.
+     */
+    static final class Fragment extends WebSocketMessage {
+        final boolean fin;
+        final boolean first;
+        final boolean compressed;
+
+        Fragment(int opcode, byte[] bytes, boolean first, boolean fin, boolean compressed) {
+            super(first ? opcode : WebSocketMessage.OPCODE_CONTINUATION, bytes);
+            this.first = first;
+            this.fin = fin;
+            this.compressed = compressed;
+        }
+    }
+
+    private final class MessageOutputStream extends OutputStream {
+        private final int opcode;
+        private final boolean compressed;
+        private final byte[] buffer = new byte[STREAM_FRAGMENT_SIZE];
+        private int count;
+        private boolean first = true;
+        private boolean finished;
+
+        MessageOutputStream(int opcode, boolean compressed) {
+            this.opcode = opcode;
+            this.compressed = compressed;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            if (finished) throw new IOException("Stream closed");
+            if (count == buffer.length) sendFragment(false);
+            buffer[count++] = (byte) b;
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            if (off < 0 || len < 0 || len > b.length - off) throw new IndexOutOfBoundsException();
+            if (finished) throw new IOException("Stream closed");
+            while (len > 0) {
+                if (count == buffer.length) sendFragment(false);
+                int n = Math.min(len, buffer.length - count);
+                System.arraycopy(b, off, buffer, count, n);
+                count += n;
+                off += n;
+                len -= n;
+            }
+        }
+
+        /**
+         * Send what has been written so far as a fragment.
+         */
+        @Override
+        public void flush() throws IOException {
+            if (finished) throw new IOException("Stream closed");
+            if (count > 0) sendFragment(false);
+        }
+
+        /**
+         * Send the rest and end the message. Lets other messages be sent again, even if this throws.
+         */
+        @Override
+        public void close() throws IOException {
+            if (finished) return;
+            try {
+                sendFragment(true);
+            } finally {
+                finished = true;
+                messageLock.release();
+            }
+        }
+
+        private void sendFragment(boolean fin) throws IOException {
+            byte[] data = new byte[count];
+            System.arraycopy(buffer, 0, data, 0, count);
+            count = 0;
+            Fragment fragment = new Fragment(opcode, data, first, fin, compressed);
+            first = false;
+            try {
+                send2(fragment);
+            } catch (IOException e) {
+                if (!finished) {
+                    finished = true;
+                    messageLock.release();
+                }
+                throw e;
+            }
+        }
+    }
+
+    /**
      * Send a message. In non-blocking mode the message is queued and sent by the outgoing thread.
+     * <p>
+     * Text and binary messages wait while a message stream from {@link #sendBinaryStream()} or
+     * {@link #sendTextStream()} is open, until it is closed.
      *
      * @param msg the message to send
      * @throws IOException if the connection is closed or closing, or the message could not be written
      */
     public void send(WebSocketMessage msg) throws IOException {
+        if (msg.isControlMessage()) {
+            send2(msg);
+            return;
+        }
+        // Wait while a message stream is open, its fragments must not be interleaved with other messages.
+        acquireMessageLock();
+        try {
+            send2(msg);
+        } finally {
+            messageLock.release();
+        }
+    }
+
+    private void acquireMessageLock() throws IOException {
+        try {
+            messageLock.acquire();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("Interrupted while waiting for a message stream to be closed");
+        }
+    }
+
+    /**
+     * Send a frame: queue it in non-blocking mode, write it in blocking mode.
+     */
+    private void send2(WebSocketMessage msg) throws IOException {
         boolean isClose = msg.getOpcode() == WebSocketMessage.OPCODE_CLOSE;
         if (nonBlockingMode) {
             synchronized (sendQueueLock) {
@@ -801,15 +1124,27 @@ public class SimpleWebsocket implements Closeable {
         // Build the whole frame and write it at once: two writes per frame interact badly with Nagle's algorithm
         // and delayed ACKs.
         byte[] compressedPayload = null;
+        boolean fin = true;
+        boolean rsv1 = false;
         PerMessageDeflate deflate = this.deflate;
-        if (compressOutgoing && deflate != null && !msg.isControlMessage() && deflate.canCompress(msg.getLength())) {
-            compressedPayload = deflate.compress(msg.rawBytes(), 0, msg.getLength());
+        if (msg instanceof Fragment) {
+            Fragment fragment = (Fragment) msg;
+            fin = fragment.fin;
+            if (fragment.compressed) {
+                // The fragments of a stream are compressed as one message, with one deflate context.
+                compressedPayload = deflate.compress(msg.rawBytes(), 0, msg.getLength(), fin);
+                rsv1 = fragment.first;
+            }
+        } else if (compressOutgoing && deflate != null && !msg.isControlMessage()
+                && deflate.canCompress(msg.getLength())) {
+            compressedPayload = deflate.compress(msg.rawBytes(), 0, msg.getLength(), true);
+            rsv1 = true;
         }
         int len = compressedPayload != null ? compressedPayload.length : msg.getLength();
         int headerLength = len < 126 ? 2 : (len <= 65535 ? 4 : 10);
         int payloadOffset = isClient ? headerLength + 4 : headerLength;
         byte[] frame = new byte[payloadOffset + len];
-        frame[0] = (byte) (0x80 | (compressedPayload != null ? 0x40 : 0) | (msg.getOpcode() & 0xF));
+        frame[0] = (byte) ((fin ? 0x80 : 0) | (rsv1 ? 0x40 : 0) | (msg.getOpcode() & 0xF));
         if (len < 126) {
             frame[1] = (byte) len;
         } else if (len <= 65535) {

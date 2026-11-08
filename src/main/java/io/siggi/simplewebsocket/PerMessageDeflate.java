@@ -205,12 +205,20 @@ final class PerMessageDeflate {
     }
 
     /**
-     * Compress a whole message.
+     * @return true if a message of unknown length may be compressed, see {@link #canCompress(int)}
+     */
+    boolean canCompressStream() {
+        return localMaxWindowBits >= 15;
+    }
+
+    /**
+     * Compress a whole message, or one fragment of a message.
      *
+     * @param last true for a whole message or the last fragment
      * @return the compressed payload
      * @throws IOException if the connection has been closed
      */
-    byte[] compress(byte[] data, int offset, int length) throws IOException {
+    byte[] compress(byte[] data, int offset, int length, boolean last) throws IOException {
         synchronized (deflateLock) {
             if (ended) throw new IOException("WebSocket is closed");
             if (deflater == null) deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true);
@@ -222,18 +230,49 @@ final class PerMessageDeflate {
                 n = deflater.deflate(buffer, 0, buffer.length, Deflater.SYNC_FLUSH);
                 out.write(buffer, 0, n);
             } while (n == buffer.length || !deflater.needsInput());
-            if (localNoContextTakeover) deflater.reset();
+            if (localNoContextTakeover && last) deflater.reset();
             byte[] result = out.toByteArray();
-            // A sync flush ends with an empty stored block, 00 00 ff ff, which is left out on the wire.
-            int resultLength = result.length;
-            if (resultLength >= 4 && result[resultLength - 4] == 0 && result[resultLength - 3] == 0
-                    && result[resultLength - 2] == (byte) 0xff && result[resultLength - 1] == (byte) 0xff) {
-                resultLength -= 4;
+            // A sync flush ends with an empty stored block, whose last 4 bytes (00 00 ff ff) are left out at the end
+            // of the message and added back by the receiver. With fragments, the message may end with an empty
+            // fragment after a flushed one, so the marker is held back from each fragment and sent at the start of
+            // the next one, where it is harmless, or dropped if the message ends.
+            byte[] prefix = heldBackMarker ? TAIL : EMPTY;
+            heldBackMarker = false;
+            boolean endsWithMarker = endsWithMarker(result);
+            int resultLength = endsWithMarker ? result.length - 4 : result.length;
+            if (!last) {
+                heldBackMarker = endsWithMarker;
+                return concat(prefix, result, resultLength);
             }
-            byte[] trimmed = new byte[resultLength];
-            System.arraycopy(result, 0, trimmed, 0, resultLength);
-            return trimmed;
+            if (resultLength == 0 && prefix.length == 0 && !endsWithMarker) {
+                // Nothing was output (zlib doesn't repeat a flush without new input) and no marker was held back, so
+                // the stream is at a block boundary: a single 00 byte plus the receiver's marker is an empty block.
+                return new byte[]{0x00};
+            }
+            if (!endsWithMarker) {
+                // The held back marker, if any, is the end of the message: leave it out.
+                return concat(EMPTY, result, resultLength);
+            }
+            return concat(prefix, result, resultLength);
         }
+    }
+
+    private static final byte[] EMPTY = new byte[0];
+    /**
+     * The last fragment ended with a sync flush marker that hasn't been sent yet. Guarded by deflateLock.
+     */
+    private boolean heldBackMarker;
+
+    private static boolean endsWithMarker(byte[] b) {
+        int n = b.length;
+        return n >= 4 && b[n - 4] == 0 && b[n - 3] == 0 && b[n - 2] == (byte) 0xff && b[n - 1] == (byte) 0xff;
+    }
+
+    private static byte[] concat(byte[] prefix, byte[] data, int dataLength) {
+        byte[] result = new byte[prefix.length + dataLength];
+        System.arraycopy(prefix, 0, result, 0, prefix.length);
+        System.arraycopy(data, 0, result, prefix.length, dataLength);
+        return result;
     }
 
     /**
@@ -250,8 +289,8 @@ final class PerMessageDeflate {
      *
      * @param data  the frame payload
      * @param last  true for the final frame of the message
-     * @param out   where the decompressed bytes go
-     * @param limit the maximum size out may reach
+     * @param out   where the decompressed bytes go, should be empty
+     * @param limit the maximum number of bytes this frame may decompress to
      * @throws DataFormatException if the data is not valid deflate data
      * @throws TooBigException     if the output would exceed the limit
      * @throws IOException         if the connection has been closed
