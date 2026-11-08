@@ -21,6 +21,7 @@ public abstract class WebSocketSettings<T extends WebSocketSettings<T>> {
     private volatile int writeTimeout = 15000;
     private volatile long maxQueuedBytes = 16L * 1024L * 1024L;
     private volatile boolean handleIncomingPingsAutomatically = true;
+    private volatile long pingInterval = 5000L;
     private volatile boolean allowIncomingCompression = true;
     private volatile boolean compressOutgoing = false;
     private volatile List<String> subprotocols = Collections.emptyList();
@@ -159,6 +160,28 @@ public abstract class WebSocketSettings<T extends WebSocketSettings<T>> {
     }
 
     /**
+     * @return the ping interval in milliseconds
+     * @see SimpleWebsocket#setPingInterval(long)
+     */
+    public long getPingInterval() {
+        return pingInterval;
+    }
+
+    /**
+     * Set how often to send pings to keep connections alive and detect peers that stopped responding. Defaults to 5
+     * seconds. Note that {@link SimpleWebsocket#useNonBlockingMode(long)} sets its own interval.
+     *
+     * @param pingInterval milliseconds, 0 to not send pings
+     * @return this
+     * @see SimpleWebsocket#setPingInterval(long)
+     */
+    public T setPingInterval(long pingInterval) {
+        if (pingInterval < 0L) throw new IllegalArgumentException("pingInterval must not be negative");
+        this.pingInterval = pingInterval;
+        return self();
+    }
+
+    /**
      * @return true if the peer may send compressed messages
      * @see #setAllowIncomingCompression(boolean)
      */
@@ -258,5 +281,6 @@ public abstract class WebSocketSettings<T extends WebSocketSettings<T>> {
         ws.setMaxQueuedBytes(maxQueuedBytes);
         ws.setHandleIncomingPingsAutomatically(handleIncomingPingsAutomatically);
         ws.setCompressOutgoing(compressOutgoing);
+        ws.setPingInterval(pingInterval);
     }
 }

@@ -80,7 +80,16 @@ public class SimpleWebsocket implements Closeable {
 
     private volatile long maxPayloadLength = 16384;
     private volatile long maxMessageSize = 1048576;
-    private long pingFrequency = 5000L;
+    private volatile long pingInterval = 5000L;
+    private volatile int readTimeout = 15000;
+    /**
+     * When data was last received, or a keepalive ping sent, in blocking mode. Only used by the reading thread.
+     */
+    private long lastReadActivity = System.currentTimeMillis();
+    /**
+     * Payload of the pings sent automatically in blocking mode, so their pongs can be recognized and not returned.
+     */
+    private static final byte[] KEEPALIVE_PING_PAYLOAD = "SimpleWebsocket keepalive".getBytes(StandardCharsets.US_ASCII);
     private volatile boolean nonBlockingMode = false;
     private volatile boolean handleIncomingPingsAutomatically = true;
 
@@ -261,19 +270,18 @@ public class SimpleWebsocket implements Closeable {
      * @throws IOException if the timeout could not be read from the socket
      */
     public int getReadTimeout() throws IOException {
-        return socket.getSoTimeout();
+        return readTimeout;
     }
 
     /**
      * Set how long a read may wait for data from the peer before failing with a
      * {@link java.net.SocketTimeoutException}. Defaults to 15 seconds.
      * <p>
-     * In non-blocking mode, the pings sent every {@code pingFrequency} milliseconds make a responsive peer send pongs,
-     * so the timeout only triggers when the peer has stopped responding. In blocking mode no pings are sent
-     * automatically, and browsers don't send pings of their own, so either send pings yourself (for example from
-     * another thread, at an interval shorter than the timeout), or set the timeout to 0 to disable it.
+     * The pings sent at the {@link #setPingInterval(long) ping interval} make a responsive peer send pongs, so with
+     * pings enabled (the default) the timeout only triggers when the peer has stopped responding. In blocking mode,
+     * pings are only sent while a thread is waiting in read, see {@link #setPingInterval(long)}.
      * <p>
-     * A timeout may happen in the middle of a frame, so treat it as fatal and close the connection.
+     * Treat a timeout as fatal and close the connection.
      *
      * @param timeoutMillis the read timeout in milliseconds, 0 to never time out
      * @throws IOException if the timeout could not be set on the socket
@@ -281,6 +289,7 @@ public class SimpleWebsocket implements Closeable {
     public void setReadTimeout(int timeoutMillis) throws IOException {
         if (timeoutMillis < 0) throw new IllegalArgumentException("timeoutMillis must not be negative");
         socket.setSoTimeout(timeoutMillis);
+        this.readTimeout = timeoutMillis;
     }
 
     /**
@@ -404,13 +413,6 @@ public class SimpleWebsocket implements Closeable {
     }
 
     /**
-     * Switch to non-blocking mode: incoming messages are passed to listeners, sends are queued, and a ping is sent
-     * every pingFrequency milliseconds. Whether pings are answered automatically is kept as set by
-     * {@link #setHandleIncomingPingsAutomatically(boolean)}.
-     *
-     * @param pingFrequency milliseconds between pings, 0 to not send pings
-     */
-    /**
      * @return the address of the peer. For a server behind a reverse proxy, this is the proxy's address, the
      * client's address is usually in a handshake header such as X-Forwarded-For, see {@link #getHandshakeHeader}.
      */
@@ -516,6 +518,50 @@ public class SimpleWebsocket implements Closeable {
         this.compressOutgoing = compressOutgoing;
     }
 
+    /**
+     * Get the ping interval. See {@link #setPingInterval(long)}.
+     *
+     * @return milliseconds without incoming data before a ping is sent, 0 if pings are not sent
+     */
+    public long getPingInterval() {
+        return pingInterval;
+    }
+
+    /**
+     * Set how often to send pings to keep the connection alive and detect a peer that has stopped responding.
+     * Defaults to 5 seconds.
+     * <p>
+     * In blocking mode, a ping is sent while a thread is waiting in {@link #read()} or {@link #readStream()} and
+     * nothing has been received for this long. The peer's pong to such a ping is not returned by read. Pings keep a
+     * responsive peer sending data, so {@link #setReadTimeout(int) the read timeout} only triggers when the peer has
+     * stopped responding.
+     * <p>
+     * In non-blocking mode, a ping is sent at this interval by the outgoing thread.
+     *
+     * @param pingInterval milliseconds, 0 to not send pings
+     */
+    public void setPingInterval(long pingInterval) {
+        if (pingInterval < 0L) throw new IllegalArgumentException("pingInterval must not be negative");
+        this.pingInterval = pingInterval;
+    }
+
+    /**
+     * Switch to non-blocking mode: incoming messages are passed to listeners, sends are queued, and a ping is sent
+     * at the {@link #setPingInterval(long) ping interval}. Whether pings are answered automatically is kept as set by
+     * {@link #setHandleIncomingPingsAutomatically(boolean)}.
+     */
+    public void useNonBlockingMode() {
+        useNonBlockingMode(pingInterval, handleIncomingPingsAutomatically, null);
+    }
+
+    /**
+     * Switch to non-blocking mode: incoming messages are passed to listeners, sends are queued, and a ping is sent
+     * every pingFrequency milliseconds. Whether pings are answered automatically is kept as set by
+     * {@link #setHandleIncomingPingsAutomatically(boolean)}.
+     *
+     * @param pingFrequency milliseconds between pings, 0 to not send pings; sets the
+     *                      {@link #setPingInterval(long) ping interval}
+     */
     public void useNonBlockingMode(long pingFrequency) {
         useNonBlockingMode(pingFrequency, handleIncomingPingsAutomatically, null);
     }
@@ -527,7 +573,8 @@ public class SimpleWebsocket implements Closeable {
             }
             nonBlockingMode = true;
         }
-        this.pingFrequency = pingFrequency;
+        if (pingFrequency < 0L) pingFrequency = 0L;
+        this.pingInterval = pingFrequency;
         this.handleIncomingPingsAutomatically = handleIncomingPingsAutomatically;
         Thread incoming;
         Thread outgoing;
@@ -552,8 +599,9 @@ public class SimpleWebsocket implements Closeable {
      * automatically and not returned, unless that has been turned off with
      * {@link #setHandleIncomingPingsAutomatically(boolean)}.
      * <p>
-     * Reads time out after the read timeout (15 seconds by default) if nothing arrives. See
-     * {@link #setReadTimeout(int)}.
+     * While waiting, a ping is sent when nothing has arrived for the {@link #setPingInterval(long) ping interval}
+     * (5 seconds by default). Reads time out after the read timeout (15 seconds by default) if the peer doesn't
+     * respond. See {@link #setReadTimeout(int)}.
      *
      * @return the message, or null if the connection was closed
      * @throws IOException if an I/O error occurs, or the read times out
@@ -570,6 +618,9 @@ public class SimpleWebsocket implements Closeable {
                     // Pongs are written directly rather than through send(), so they don't fail after close().
                     send0(WebSocketMessage.createPong(msg));
                     continue;
+                }
+                if (msg != null && isKeepalivePong(msg)) {
+                    continue; // the answer to a ping sent by readFirstByte
                 }
                 return msg;
             }
@@ -830,7 +881,7 @@ public class SimpleWebsocket implements Closeable {
     }
 
     private WebSocketPacket read1() throws IOException {
-        int b0 = in.read();
+        int b0 = readFirstByte();
         if (b0 == -1) {
             return null;
         }
@@ -898,6 +949,52 @@ public class SimpleWebsocket implements Closeable {
             }
         }
         return new WebSocketPacket(fin, opcode, payload, compressed);
+    }
+
+    /**
+     * Read the first byte of a frame. In blocking mode with pings enabled, wait in steps so a ping can be sent when
+     * nothing has arrived for the ping interval. Only here, between frames, can a read time out without losing part
+     * of a frame.
+     */
+    private int readFirstByte() throws IOException {
+        long interval = pingInterval;
+        if (nonBlockingMode || interval <= 0L || closed) {
+            int b = in.read();
+            lastReadActivity = System.currentTimeMillis();
+            return b;
+        }
+        int timeout = readTimeout;
+        long deadline = timeout > 0 ? System.currentTimeMillis() + timeout : Long.MAX_VALUE;
+        try {
+            while (true) {
+                long now = System.currentTimeMillis();
+                long untilPing = lastReadActivity + interval - now;
+                if (untilPing <= 0L) {
+                    send0(new WebSocketMessage(WebSocketMessage.OPCODE_PING, KEEPALIVE_PING_PAYLOAD));
+                    lastReadActivity = now;
+                    untilPing = interval;
+                }
+                long untilDeadline = deadline - now;
+                if (untilDeadline <= 0L) {
+                    throw new SocketTimeoutException("Read timed out");
+                }
+                socket.setSoTimeout((int) Math.max(1L, Math.min(Math.min(untilPing, untilDeadline), Integer.MAX_VALUE)));
+                try {
+                    int b = in.read();
+                    lastReadActivity = System.currentTimeMillis();
+                    return b;
+                } catch (SocketTimeoutException e) {
+                    // Nothing arrived yet: check whether a ping is due, or the read timeout has passed.
+                }
+            }
+        } finally {
+            socket.setSoTimeout(timeout); // the rest of the frame is read with the normal timeout
+        }
+    }
+
+    private static boolean isKeepalivePong(WebSocketMessage msg) {
+        return msg.getOpcode() == WebSocketMessage.OPCODE_PONG
+                && java.util.Arrays.equals(msg.rawBytes(), KEEPALIVE_PING_PAYLOAD);
     }
 
     static boolean isValidUtf8(byte[] bytes, int offset) {
@@ -1624,6 +1721,7 @@ public class SimpleWebsocket implements Closeable {
                             // socket is closed when the peer answers, or by the force-close timer.
                             return;
                         }
+                        long pingFrequency = pingInterval;
                         if (pingFrequency <= 0L) {
                             // Pings disabled, wait until there's something to send.
                             sendQueueLock.wait();
