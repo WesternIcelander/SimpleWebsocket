@@ -68,6 +68,7 @@ public class WebSocketAcceptor extends WebSocketSettings<WebSocketAcceptor> {
         applyTo(ws);
         ws.setDeflate(deflate, isCompressingOutgoing());
         ws.setSubprotocol(subprotocol);
+        ws.setHandshakeHeaders(SimpleWebsocketUtil.immutableHeaders(request.headers()));
         return ws;
     }
 

@@ -15,6 +15,7 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedList;
@@ -120,6 +121,7 @@ public class SimpleWebsocket implements Closeable {
     private PerMessageDeflate deflate;
     private volatile boolean compressOutgoing;
     private String subprotocol;
+    private Map<String, List<String>> handshakeHeaders = Collections.emptyMap();
 
     private final long id;
     private static long nextId = 0;
@@ -320,6 +322,30 @@ public class SimpleWebsocket implements Closeable {
      *
      * @param pingFrequency milliseconds between pings, 0 to not send pings
      */
+    void setHandshakeHeaders(Map<String, List<String>> handshakeHeaders) {
+        this.handshakeHeaders = handshakeHeaders;
+    }
+
+    /**
+     * Get the HTTP headers the peer sent during the handshake: the server's response headers on the client side
+     * (cookies, custom headers, ...), the client's request headers on the server side.
+     *
+     * @return an unmodifiable map from header name (case-insensitive) to its values, in the order received
+     */
+    public Map<String, List<String>> getHandshakeHeaders() {
+        return handshakeHeaders;
+    }
+
+    /**
+     * Get the first value of a header the peer sent during the handshake. See {@link #getHandshakeHeaders()}.
+     *
+     * @param name the header name, case-insensitive
+     * @return the first value, or null if the header wasn't sent
+     */
+    public String getHandshakeHeader(String name) {
+        return SimpleWebsocketUtil.first(handshakeHeaders, name);
+    }
+
     void setSubprotocol(String subprotocol) {
         this.subprotocol = subprotocol;
     }

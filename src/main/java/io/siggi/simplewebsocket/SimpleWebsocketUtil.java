@@ -8,9 +8,10 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 class SimpleWebsocketUtil {
     // Limits on the server's handshake response, so a misbehaving server can't make the client buffer forever.
@@ -42,6 +43,27 @@ class SimpleWebsocketUtil {
         return result;
     }
 
+    /**
+     * @return the first value of the header, or null
+     */
+    static String first(Map<String, List<String>> headers, String name) {
+        List<String> values = headers.get(name);
+        return values == null || values.isEmpty() ? null : values.get(0);
+    }
+
+    /**
+     * Make an unmodifiable copy of the headers with case-insensitive names.
+     */
+    static Map<String, List<String>> immutableHeaders(Map<String, List<String>> headers) {
+        Map<String, List<String>> copy = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
+            if (entry.getKey() == null || entry.getValue() == null) continue;
+            copy.computeIfAbsent(entry.getKey(), k -> new ArrayList<>()).addAll(entry.getValue());
+        }
+        copy.replaceAll((k, v) -> Collections.unmodifiableList(v));
+        return Collections.unmodifiableMap(copy);
+    }
+
     static boolean hasToken(String headerValue, String token) {
         if (headerValue == null) return false;
         for (String part : headerValue.split(",")) {
@@ -50,8 +72,13 @@ class SimpleWebsocketUtil {
         return false;
     }
 
-    static Map<String, String> readHeaders(InputStream in) throws IOException {
-        HashMap<String, String> map = new HashMap<>();
+    /**
+     * Read HTTP headers up to the empty line.
+     *
+     * @return header name to values, with case-insensitive names
+     */
+    static Map<String, List<String>> readHeaders(InputStream in) throws IOException {
+        Map<String, List<String>> map = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         String line;
         int count = 0;
         while ((line = readLine(in)) != null) {
@@ -63,7 +90,7 @@ class SimpleWebsocketUtil {
             if (colonPos >= 0) {
                 String key = line.substring(0, colonPos).trim();
                 String value = line.substring(colonPos + 1).trim();
-                map.put(key.toLowerCase(), value);
+                map.computeIfAbsent(key, k -> new ArrayList<>()).add(value);
             }
         }
         return map;

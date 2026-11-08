@@ -9,7 +9,6 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -117,33 +116,35 @@ public class WebSocketConnector extends WebSocketSettings<WebSocketConnector> {
             if (statusLine.length < 2 || !statusLine[0].startsWith("HTTP/") || !statusLine[1].equals("101")) {
                 throw new IOException("Server does not support WebSocket");
             }
-            Map<String, String> headers = SimpleWebsocketUtil.readHeaders(in);
+            Map<String, List<String>> headers = SimpleWebsocketUtil.readHeaders(in);
 
-            String response = headers.get("sec-websocket-accept");
+            String response = SimpleWebsocketUtil.first(headers, "Sec-WebSocket-Accept");
             if (!expectedResponse.equals(response)
-                    || !SimpleWebsocketUtil.hasToken(headers.get("upgrade"), "websocket")
-                    || !SimpleWebsocketUtil.hasToken(headers.get("connection"), "Upgrade")) {
+                    || !SimpleWebsocketUtil.hasToken(SimpleWebsocketUtil.first(headers, "Upgrade"), "websocket")
+                    || !SimpleWebsocketUtil.hasToken(SimpleWebsocketUtil.first(headers, "Connection"), "Upgrade")) {
                 throw new IOException("Server does not support WebSocket");
             }
-            String subprotocol = headers.get("sec-websocket-protocol");
-            if (subprotocol != null) {
-                subprotocol = subprotocol.trim();
+            List<String> protocolHeaders = headers.get("Sec-WebSocket-Protocol");
+            String subprotocol = null;
+            if (protocolHeaders != null) {
+                subprotocol = String.join(",", protocolHeaders).trim();
                 if (!subprotocols.contains(subprotocol)) {
                     throw new IOException("Server selected a subprotocol that wasn't offered: " + subprotocol);
                 }
             }
-            String extensions = headers.get("sec-websocket-extensions");
+            List<String> extensions = headers.get("Sec-WebSocket-Extensions");
             PerMessageDeflate deflate = null;
-            if (extensions != null && !extensions.trim().isEmpty()) {
+            if (extensions != null && !SimpleWebsocketUtil.splitList(extensions).isEmpty()) {
                 if (!offerCompression) {
                     throw new IOException("Server accepted an extension that wasn't offered: " + extensions);
                 }
-                deflate = PerMessageDeflate.negotiateClient(Collections.singletonList(extensions));
+                deflate = PerMessageDeflate.negotiateClient(extensions);
             }
             SimpleWebsocket ws = new SimpleWebsocket(socket, true);
             applyTo(ws);
             ws.setDeflate(deflate, isCompressingOutgoing());
             ws.setSubprotocol(subprotocol);
+            ws.setHandshakeHeaders(SimpleWebsocketUtil.immutableHeaders(headers));
             success = true;
             return ws;
         } finally {
