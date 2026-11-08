@@ -1,5 +1,6 @@
 package io.siggi.simplewebsocket;
 
+import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
@@ -24,7 +25,60 @@ import java.util.Map;
 public class WebSocketConnector extends WebSocketSettings<WebSocketConnector> {
     private static final int HANDSHAKE_TIMEOUT = 15000;
 
+    private volatile SSLSocketFactory sslSocketFactory = null;
+    private volatile boolean hostnameVerification = true;
+
     public WebSocketConnector() {
+    }
+
+    /**
+     * @return the socket factory used for wss connections, or null for the JVM default
+     * @see #setSslSocketFactory(SSLSocketFactory)
+     */
+    public SSLSocketFactory getSslSocketFactory() {
+        return sslSocketFactory;
+    }
+
+    /**
+     * Set the socket factory for wss connections, for example to trust a self-signed certificate during development,
+     * use a custom trust store, or present a client certificate. Defaults to the JVM's default factory.
+     *
+     * @param sslSocketFactory the factory, or null for the JVM default
+     * @return this
+     */
+    public WebSocketConnector setSslSocketFactory(SSLSocketFactory sslSocketFactory) {
+        this.sslSocketFactory = sslSocketFactory;
+        return this;
+    }
+
+    /**
+     * Use the socket factory of an SSLContext for wss connections. See {@link #setSslSocketFactory(SSLSocketFactory)}.
+     *
+     * @param sslContext the context, or null for the JVM default
+     * @return this
+     */
+    public WebSocketConnector setSslContext(SSLContext sslContext) {
+        return setSslSocketFactory(sslContext == null ? null : sslContext.getSocketFactory());
+    }
+
+    /**
+     * @return true if the server's certificate must be valid for the host connected to
+     * @see #setHostnameVerification(boolean)
+     */
+    public boolean isHostnameVerification() {
+        return hostnameVerification;
+    }
+
+    /**
+     * Set whether to check that the server's certificate is valid for the host in the URI. Defaults to true. Only
+     * turn this off for testing: without it, anyone with any trusted certificate can impersonate the server.
+     *
+     * @param hostnameVerification true to verify the host name
+     * @return this
+     */
+    public WebSocketConnector setHostnameVerification(boolean hostnameVerification) {
+        this.hostnameVerification = hostnameVerification;
+        return this;
     }
 
     /**
@@ -66,13 +120,16 @@ public class WebSocketConnector extends WebSocketSettings<WebSocketConnector> {
             socket.setTcpNoDelay(true); // WebSocket messages should go out right away, not wait for more data
             socket.setSoTimeout(HANDSHAKE_TIMEOUT);
             if (secure) {
-                // SSLSocket only checks the certificate chain, not that the certificate is for this host.
-                SSLSocket sslSocket = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
-                        .createSocket(socket, host, port, true);
+                SSLSocketFactory factory = sslSocketFactory;
+                if (factory == null) factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                SSLSocket sslSocket = (SSLSocket) factory.createSocket(socket, host, port, true);
                 socket = sslSocket;
-                SSLParameters parameters = sslSocket.getSSLParameters();
-                parameters.setEndpointIdentificationAlgorithm("HTTPS");
-                sslSocket.setSSLParameters(parameters);
+                if (hostnameVerification) {
+                    // SSLSocket only checks the certificate chain, not that the certificate is for this host.
+                    SSLParameters parameters = sslSocket.getSSLParameters();
+                    parameters.setEndpointIdentificationAlgorithm("HTTPS");
+                    sslSocket.setSSLParameters(parameters);
+                }
                 sslSocket.startHandshake();
             }
 
