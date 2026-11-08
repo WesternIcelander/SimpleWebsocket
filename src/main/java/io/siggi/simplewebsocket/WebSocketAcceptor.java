@@ -51,8 +51,16 @@ public class WebSocketAcceptor extends WebSocketSettings<WebSocketAcceptor> {
 
         request.response.setHeader("Sec-WebSocket-Accept", Util.generateExpectedResponse(webSocketKey));
 
+        PerMessageDeflate deflate = negotiateCompression()
+                ? PerMessageDeflate.negotiateServer(request.getHeaders("Sec-WebSocket-Extensions"))
+                : null;
+        if (deflate != null) {
+            request.response.setHeader("Sec-WebSocket-Extensions", deflate.responseHeader);
+        }
+
         SimpleWebsocket ws = new SimpleWebsocket(request.response.upgradeConnection("websocket"), false);
         applyTo(ws);
+        ws.setDeflate(deflate, isCompressingOutgoing());
         return ws;
     }
 }

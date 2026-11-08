@@ -102,6 +102,13 @@ public class WebSocketMessage {
         System.arraycopy(bytes, 0, b, 0, Math.min(bytes.length, b.length));
     }
 
+    /**
+     * The payload without copying. Must not be modified.
+     */
+    byte[] rawBytes() {
+        return bytes;
+    }
+
     void copyTo(byte[] destination, int offset) {
         System.arraycopy(bytes, 0, destination, offset, bytes.length);
     }

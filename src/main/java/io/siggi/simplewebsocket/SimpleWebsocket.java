@@ -28,6 +28,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.zip.DataFormatException;
 
 public class SimpleWebsocket implements Closeable {
     private final Socket socket;
@@ -112,6 +113,12 @@ public class SimpleWebsocket implements Closeable {
      */
     private volatile Thread outgoingThread;
     private volatile int writeTimeout = 15000;
+
+    /**
+     * The negotiated permessage-deflate extension, null if not negotiated. Set before the connection is used.
+     */
+    private PerMessageDeflate deflate;
+    private volatile boolean compressOutgoing;
 
     private final long id;
     private static long nextId = 0;
@@ -312,6 +319,37 @@ public class SimpleWebsocket implements Closeable {
      *
      * @param pingFrequency milliseconds between pings, 0 to not send pings
      */
+    void setDeflate(PerMessageDeflate deflate, boolean compressOutgoing) {
+        this.deflate = deflate;
+        this.compressOutgoing = compressOutgoing;
+    }
+
+    /**
+     * @return true if the permessage-deflate extension was negotiated, so either side may compress messages
+     */
+    public boolean isCompressionNegotiated() {
+        return deflate != null;
+    }
+
+    /**
+     * @return true if outgoing messages are compressed
+     * @see #setCompressOutgoing(boolean)
+     */
+    public boolean isCompressingOutgoing() {
+        return compressOutgoing && deflate != null;
+    }
+
+    /**
+     * Set whether to compress outgoing text and binary messages. Only has an effect if compression was negotiated,
+     * see {@link #isCompressionNegotiated()}. Can be changed at any time. The default comes from
+     * {@link WebSocketSettings#setCompressOutgoing(boolean)}, which is off.
+     *
+     * @param compressOutgoing true to compress outgoing messages
+     */
+    public void setCompressOutgoing(boolean compressOutgoing) {
+        this.compressOutgoing = compressOutgoing;
+    }
+
     public void useNonBlockingMode(long pingFrequency) {
         useNonBlockingMode(pingFrequency, handleIncomingPingsAutomatically, null);
     }
@@ -383,6 +421,7 @@ public class SimpleWebsocket implements Closeable {
      */
     private static final int KEEP_READ_BUFFER_SIZE = 65536;
     private int readOpcode = 0;
+    private boolean readCompressed = false;
     private boolean messageInProgress = false;
     private boolean receivedCloseFrame = false;
 
@@ -428,12 +467,23 @@ public class SimpleWebsocket implements Closeable {
                 }
                 readBuffer.reset();
                 readOpcode = pkt.opcode;
+                readCompressed = pkt.compressed;
+            }
+            if (readCompressed) {
+                // Decompress as the frames arrive, the limit applies to the decompressed size.
+                try {
+                    deflate.decompress(pkt.payload, pkt.fin, readBuffer, maxMessageSize);
+                } catch (DataFormatException e) {
+                    return fail(CLOSE_INVALID_DATA);
+                } catch (PerMessageDeflate.TooBigException e) {
+                    return fail(CLOSE_MESSAGE_TOO_BIG);
+                }
             }
             if (pkt.fin) {
                 messageInProgress = false;
                 byte[] payload;
-                if (readBuffer.size() != 0) {
-                    readBuffer.write(pkt.payload);
+                if (readCompressed || readBuffer.size() != 0) {
+                    if (!readCompressed) readBuffer.write(pkt.payload);
                     payload = readBuffer.toByteArray();
                     if (payload.length > KEEP_READ_BUFFER_SIZE) {
                         readBuffer = new ByteArrayOutputStream();
@@ -449,7 +499,7 @@ public class SimpleWebsocket implements Closeable {
                 return new WebSocketMessage(readOpcode, payload);
             } else {
                 messageInProgress = true;
-                readBuffer.write(pkt.payload);
+                if (!readCompressed) readBuffer.write(pkt.payload);
             }
         }
     }
@@ -464,8 +514,12 @@ public class SimpleWebsocket implements Closeable {
             return null;
         }
         boolean fin = (b0 & 0x80) != 0;
-        boolean rsv = (b0 & 0x70) != 0;
+        boolean rsv1 = (b0 & 0x40) != 0;
+        boolean rsv23 = (b0 & 0x30) != 0;
         int opcode = b0 & 0x0F;
+        // RSV1 marks a compressed message, set only on its first frame, and only if permessage-deflate is in use.
+        boolean compressed = rsv1 && deflate != null
+                && (opcode == WebSocketMessage.OPCODE_TEXT || opcode == WebSocketMessage.OPCODE_BINARY);
         boolean mask = (b1 & 0x80) != 0;
         long lengthOfPayload = b1 & 0x7F;
         if (lengthOfPayload == 126L || lengthOfPayload == 127L) {
@@ -479,17 +533,20 @@ public class SimpleWebsocket implements Closeable {
             }
         }
         boolean controlFrame = opcode >= 0x8;
-        if (rsv // no extensions are negotiated, so the reserved bits must be 0
+        if (rsv23 || (rsv1 && !compressed) // reserved bits must be 0 unless an extension defines them
                 || !isKnownOpcode(opcode)
                 || (controlFrame && (!fin || lengthOfPayload > 125L)) // control frames can't be fragmented or long
                 || mask == isClient) { // clients must mask their frames, servers must not
             return fail(CLOSE_PROTOCOL_ERROR);
         }
         // Check the limits before allocating anything. A 64-bit length with the high bit set is negative.
+        // Compressed messages are checked against maxMessageSize while decompressing instead.
+        boolean partOfCompressedMessage = compressed
+                || (opcode == WebSocketMessage.OPCODE_CONTINUATION && messageInProgress && readCompressed);
         long messageSizeSoFar = opcode == WebSocketMessage.OPCODE_CONTINUATION ? readBuffer.size() : 0L;
         if (lengthOfPayload < 0L
                 || lengthOfPayload > maxPayloadLength
-                || (!controlFrame && messageSizeSoFar + lengthOfPayload > maxMessageSize)) {
+                || (!controlFrame && !partOfCompressedMessage && messageSizeSoFar + lengthOfPayload > maxMessageSize)) {
             return fail(CLOSE_MESSAGE_TOO_BIG);
         }
         byte[] maskKey = null;
@@ -508,7 +565,7 @@ public class SimpleWebsocket implements Closeable {
                 payload[i] ^= maskKey[i & 3];
             }
         }
-        return new WebSocketPacket(fin, opcode, payload);
+        return new WebSocketPacket(fin, opcode, payload, compressed);
     }
 
     static boolean isValidUtf8(byte[] bytes, int offset) {
@@ -662,11 +719,16 @@ public class SimpleWebsocket implements Closeable {
     private void send1(WebSocketMessage msg) throws IOException {
         // Build the whole frame and write it at once: two writes per frame interact badly with Nagle's algorithm
         // and delayed ACKs.
-        int len = msg.getLength();
+        byte[] compressedPayload = null;
+        PerMessageDeflate deflate = this.deflate;
+        if (compressOutgoing && deflate != null && !msg.isControlMessage() && deflate.canCompress(msg.getLength())) {
+            compressedPayload = deflate.compress(msg.rawBytes(), 0, msg.getLength());
+        }
+        int len = compressedPayload != null ? compressedPayload.length : msg.getLength();
         int headerLength = len < 126 ? 2 : (len <= 65535 ? 4 : 10);
         int payloadOffset = isClient ? headerLength + 4 : headerLength;
         byte[] frame = new byte[payloadOffset + len];
-        frame[0] = (byte) (0x80 | (msg.getOpcode() & 0xF));
+        frame[0] = (byte) (0x80 | (compressedPayload != null ? 0x40 : 0) | (msg.getOpcode() & 0xF));
         if (len < 126) {
             frame[1] = (byte) len;
         } else if (len <= 65535) {
@@ -679,7 +741,11 @@ public class SimpleWebsocket implements Closeable {
                 frame[2 + i] = (byte) ((long) len >>> (56 - 8 * i));
             }
         }
-        msg.copyTo(frame, payloadOffset);
+        if (compressedPayload != null) {
+            System.arraycopy(compressedPayload, 0, frame, payloadOffset, len);
+        } else {
+            msg.copyTo(frame, payloadOffset);
+        }
         if (isClient) {
             // Clients must mask every frame with a fresh random key.
             frame[1] |= (byte) 0x80;
@@ -937,6 +1003,10 @@ public class SimpleWebsocket implements Closeable {
             socket.close();
         } catch (IOException ignored) {
         }
+        PerMessageDeflate deflate = this.deflate;
+        if (deflate != null) {
+            deflate.end(); // free native memory now rather than whenever the garbage collector gets to it
+        }
     }
 
     private static ScheduledExecutorService closeTimer() {
@@ -1053,11 +1123,13 @@ public class SimpleWebsocket implements Closeable {
         private final boolean fin;
         private final int opcode;
         private final byte[] payload;
+        private final boolean compressed;
 
-        private WebSocketPacket(boolean fin, int opcode, byte[] payload) {
+        private WebSocketPacket(boolean fin, int opcode, byte[] payload, boolean compressed) {
             this.fin = fin;
             this.opcode = opcode;
             this.payload = payload;
+            this.compressed = compressed;
         }
     }
 }

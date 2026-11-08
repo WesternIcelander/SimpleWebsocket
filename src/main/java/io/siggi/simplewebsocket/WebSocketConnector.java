@@ -9,6 +9,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -92,6 +93,10 @@ public class WebSocketConnector extends WebSocketSettings<WebSocketConnector> {
             request.append("Host: ").append(host).append(port == defaultPort ? "" : (":" + port)).append("\r\n");
             request.append("Sec-WebSocket-Key: ").append(nonce).append("\r\n");
             request.append("Sec-WebSocket-Version: 13\r\n");
+            boolean offerCompression = negotiateCompression();
+            if (offerCompression) {
+                request.append("Sec-WebSocket-Extensions: ").append(PerMessageDeflate.CLIENT_OFFER).append("\r\n");
+            }
             for (Map.Entry<String, List<String>> entry : requestHeaders.getHeaders().entrySet()) {
                 for (String value : entry.getValue()) {
                     request.append(entry.getKey()).append(": ").append(value).append("\r\n");
@@ -116,8 +121,17 @@ public class WebSocketConnector extends WebSocketSettings<WebSocketConnector> {
                     || !SimpleWebsocketUtil.hasToken(headers.get("connection"), "Upgrade")) {
                 throw new IOException("Server does not support WebSocket");
             }
+            String extensions = headers.get("sec-websocket-extensions");
+            PerMessageDeflate deflate = null;
+            if (extensions != null && !extensions.trim().isEmpty()) {
+                if (!offerCompression) {
+                    throw new IOException("Server accepted an extension that wasn't offered: " + extensions);
+                }
+                deflate = PerMessageDeflate.negotiateClient(Collections.singletonList(extensions));
+            }
             SimpleWebsocket ws = new SimpleWebsocket(socket, true);
             applyTo(ws);
+            ws.setDeflate(deflate, isCompressingOutgoing());
             success = true;
             return ws;
         } finally {

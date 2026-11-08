@@ -17,6 +17,8 @@ public abstract class WebSocketSettings<T extends WebSocketSettings<T>> {
     private volatile int writeTimeout = 15000;
     private volatile long maxQueuedBytes = 16L * 1024L * 1024L;
     private volatile boolean handleIncomingPingsAutomatically = true;
+    private volatile boolean allowIncomingCompression = true;
+    private volatile boolean compressOutgoing = false;
 
     WebSocketSettings() {
     }
@@ -152,6 +154,56 @@ public abstract class WebSocketSettings<T extends WebSocketSettings<T>> {
     }
 
     /**
+     * @return true if the peer may send compressed messages
+     * @see #setAllowIncomingCompression(boolean)
+     */
+    public boolean isAllowingIncomingCompression() {
+        return allowIncomingCompression;
+    }
+
+    /**
+     * Set whether to negotiate the permessage-deflate extension (RFC 7692) so the peer may send compressed messages.
+     * Defaults to true. Browsers compress what they send when it is negotiated.
+     * <p>
+     * Compression is negotiated for both directions at once: it is negotiated if this or
+     * {@link #setCompressOutgoing(boolean)} is enabled, and once negotiated, the peer may compress what it sends
+     * even if this is false.
+     *
+     * @param allowIncomingCompression true to let the peer compress messages
+     * @return this
+     */
+    public T setAllowIncomingCompression(boolean allowIncomingCompression) {
+        this.allowIncomingCompression = allowIncomingCompression;
+        return self();
+    }
+
+    /**
+     * @return true if outgoing messages are compressed when the peer supports it
+     * @see #setCompressOutgoing(boolean)
+     */
+    public boolean isCompressingOutgoing() {
+        return compressOutgoing;
+    }
+
+    /**
+     * Set whether to compress outgoing text and binary messages when the peer supports permessage-deflate. Defaults
+     * to false. Compression saves bandwidth for larger or repetitive messages, at the cost of CPU time and about
+     * 300 KiB of memory per connection. Can also be changed per connection with
+     * {@link SimpleWebsocket#setCompressOutgoing(boolean)}, if compression was negotiated.
+     *
+     * @param compressOutgoing true to compress outgoing messages
+     * @return this
+     */
+    public T setCompressOutgoing(boolean compressOutgoing) {
+        this.compressOutgoing = compressOutgoing;
+        return self();
+    }
+
+    boolean negotiateCompression() {
+        return allowIncomingCompression || compressOutgoing;
+    }
+
+    /**
      * Apply these settings to a new connection.
      */
     void applyTo(SimpleWebsocket ws) throws IOException {
@@ -161,5 +213,6 @@ public abstract class WebSocketSettings<T extends WebSocketSettings<T>> {
         ws.setWriteTimeout(writeTimeout);
         ws.setMaxQueuedBytes(maxQueuedBytes);
         ws.setHandleIncomingPingsAutomatically(handleIncomingPingsAutomatically);
+        ws.setCompressOutgoing(compressOutgoing);
     }
 }
