@@ -471,10 +471,11 @@ public class SimpleWebsocket implements Closeable {
         }
         incoming.setName("WebSocket-" + id + "-In");
         outgoing.setName("WebSocket-" + id + "-Out");
-        // Set before starting the incoming thread, which may need it to close the connection.
+        // The incoming thread may need the outgoing thread to send a close frame as soon as it starts, and waits for
+        // it to finish. A thread that hasn't been started yet counts as finished, so start the outgoing one first.
         this.outgoingThread = outgoing;
-        incoming.start();
         outgoing.start();
+        incoming.start();
     }
 
     /**
