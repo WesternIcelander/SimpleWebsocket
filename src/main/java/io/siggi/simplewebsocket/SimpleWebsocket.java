@@ -130,17 +130,34 @@ public class SimpleWebsocket implements Closeable {
         this.random = isClient ? new SecureRandom() : null;
     }
 
+    /**
+     * Connect to a WebSocket server with default settings. Use a {@link WebSocketConnector} to change the settings.
+     *
+     * @param uri the URI, with scheme ws or wss
+     * @return the WebSocket
+     * @throws IOException if the connection or handshake fails
+     */
     public static SimpleWebsocket connect(URI uri) throws IOException {
-        return SimpleWebsocketUtil.connect(uri, null);
-    }
-
-    public static SimpleWebsocket connect(URI uri, WebsocketHeaders headers) throws IOException {
-        return SimpleWebsocketUtil.connect(uri, headers);
+        return new WebSocketConnector().connect(uri);
     }
 
     /**
-     * Accept a WebSocket upgrade request. If the client asks for a WebSocket version other than 13, a 426 Upgrade
-     * Required response listing version 13 is sent, and an IOException is thrown.
+     * Connect to a WebSocket server with default settings, sending extra headers with the handshake request. Use a
+     * {@link WebSocketConnector} to change the settings.
+     *
+     * @param uri     the URI, with scheme ws or wss
+     * @param headers the headers to send, or null
+     * @return the WebSocket
+     * @throws IOException if the connection or handshake fails
+     */
+    public static SimpleWebsocket connect(URI uri, WebsocketHeaders headers) throws IOException {
+        return new WebSocketConnector().connect(uri, headers);
+    }
+
+    /**
+     * Accept a WebSocket upgrade request with default settings. Use a {@link WebSocketAcceptor} to change the
+     * settings. If the client asks for a WebSocket version other than 13, a 426 Upgrade Required response listing
+     * version 13 is sent, and an IOException is thrown.
      *
      * @param request the HTTP request
      * @return the WebSocket
@@ -148,7 +165,7 @@ public class SimpleWebsocket implements Closeable {
      *                     connection could not be upgraded
      */
     public static SimpleWebsocket accept(HTTPRequest request) throws IOException {
-        return SimpleWebsocketUtil.accept(request);
+        return new WebSocketAcceptor().accept(request);
     }
 
     public static boolean isWebsocketRequest(HTTPRequest request) {
